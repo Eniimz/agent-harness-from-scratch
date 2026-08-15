@@ -1,0 +1,1 @@
+Always use a friendly tone

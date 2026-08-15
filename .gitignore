@@ -3,4 +3,6 @@
 __pycache__/
 *.pyc
 memory.json
+database.db
+workspace/
 .reference/

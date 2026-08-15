@@ -2,12 +2,15 @@
 
 import json
 import os
+from pathlib import Path
 import time
+import uuid
 
 import openai
 from dotenv import load_dotenv
 from openai import OpenAI
 from tavily import TavilyClient
+import sqlite3
 
 from registry import tool, get_schemas, dispatch
 
@@ -16,8 +19,48 @@ load_dotenv()
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 
+connection = sqlite3.connect("database.db")
+cursor = connection.cursor()
+
+cursor.execute("""
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT,
+    run_id TEXT,
+    created_at TEXT
+)
+
+""")
+
+def save(run_id, messages):
+    cursor.execute(
+        """
+        INSERT INTO conversations (content, run_id)
+        VALUES (?, ?)
+        """,
+        (messages, run_id),
+    )
+    connection.commit()
+
+def load(run_id):
+    cursor.execute(
+        """
+        SELECT content FROM conversations WHERE run_id = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (run_id,),
+    )
+    matching_users = cursor.fetchall()
+    print("loaded messages from past converstion")
+
+
 MODEL = "gpt-4o-mini"
 MEMORY_FILE = "memory.json"
+RULES_DIR = Path("rules")
+SKILLS_DIR = Path("skills")
+WORKSPACE_DIR = Path("workspace")
+OFFLOAD_CHARS = 20_000 * 4  # ~20k tokens
 MAX_ITERATIONS = 10
 
 
@@ -159,6 +202,115 @@ def compress(messages: list, usage: "Usage") -> list:
     return [system, summary_msg, *recent]
 
 
+# ── system prompt: rules (always) + skill catalog (names only) ─────────────
+
+def _split_frontmatter(text: str) -> tuple[dict, str]:
+    """Pull YAML-ish key: value lines out of a leading --- block."""
+    if not text.startswith("---"):
+        return {}, text
+    _, fm, body = text.split("---", 2)
+    meta = {}
+    for line in fm.strip().splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        meta[key.strip()] = value.strip()
+    return meta, body.strip()
+
+
+def load_rules() -> str:
+    if not RULES_DIR.is_dir():
+        return ""
+    parts = [f.read_text() for f in sorted(RULES_DIR.glob("*.md"))]
+    return "\n\n".join(parts)
+
+
+def skill_catalog() -> str:
+    """Name + description only. Full body stays on disk until load_skill."""
+    if not SKILLS_DIR.is_dir():
+        return ""
+    lines = []
+    for skill_file in sorted(SKILLS_DIR.glob("*/SKILL.md")):
+        meta, _ = _split_frontmatter(skill_file.read_text())
+        name = meta.get("name") or skill_file.parent.name
+        desc = meta.get("description", "")
+        lines.append(f"- {name}: {desc}")
+    if not lines:
+        return ""
+    return (
+        "Skills (call load_skill with the name to get the full instructions):\n"
+        + "\n".join(lines)
+    )
+
+
+def assemble_system() -> str:
+    parts = [p for p in (load_rules(), skill_catalog()) if p]
+    return "\n\n".join(parts) or "You are a helpful assistant."
+
+def write_to_file(file_path: Path, content: str):
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(content)
+
+
+def read_from_file(file_path: str) -> str:
+    return Path(file_path).read_text()
+
+
+# ── hooks: Python the harness runs, not tools the model calls ──────────────
+
+HOOKS: dict[str, list] = {"pre_tool": [], "post_tool": [], "stop": []}
+
+
+def on(event: str):
+    """Register a function for pre_tool, post_tool, or stop."""
+    def wrap(fn):
+        HOOKS[event].append(fn)
+        return fn
+    return wrap
+
+
+def run_pre_tool(name, args, label=""):
+    for fn in HOOKS["pre_tool"]:
+        fn(name, args, label)
+
+
+def run_post_tool(name, args, result):
+    for fn in HOOKS["post_tool"]:
+        updated = fn(name, args, result)
+        if updated is not None:
+            result = updated
+    return result
+
+
+def run_stop(text, usage, depth=0):
+    for fn in HOOKS["stop"]:
+        fn(text, usage, depth)
+    return text
+
+
+@on("pre_tool")
+def log_tool(name, args, label=""):
+    print(f"  {label}-> {name}({str(args)[:70]})")
+
+
+@on("post_tool")
+def offload_large_result(name, args, result):
+    _ = args
+    if not result or len(result) <= OFFLOAD_CHARS:
+        return result
+    path = WORKSPACE_DIR / f"{name}_{int(time.time())}.txt"
+    write_to_file(path, result)
+    preview = "\n".join(result.splitlines()[:10])
+    print(f"  [offload] {len(result)} chars -> {path}")
+    return f"full result written to {path}\n\n{preview}"
+
+@on("stop")
+def log_usage(text, usage, depth=0):
+    _ = text
+    if depth == 0:
+        print(f"\n[usage] {usage}")
+
+
 # ── tools ──────────────────────────────────────────────────────────────────
 
 @tool
@@ -194,6 +346,19 @@ def read_from_memory(memory_key: str) -> str:
 
 
 @tool
+def load_skill(name: str) -> str:
+    """Load the full instructions for a named skill.
+
+    name: exact skill name from the catalog (folder under skills/)
+    """
+    allowed = all(c.isalnum() or c in "-_" for c in name) and name
+    path = SKILLS_DIR / name / "SKILL.md"
+    if not allowed or not path.is_file():
+        return f"unknown skill: {name}"
+    return path.read_text()
+
+
+@tool
 def delegate(task: str) -> str:
     """Hand a self-contained task to a sub-agent and get back just its answer.
 
@@ -222,7 +387,7 @@ _CURRENT_USAGE: "Usage | None" = None
 _CURRENT_DEPTH: int = 0
 
 
-def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0) -> str:
+def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0, run_id: str = "") -> str:
     global _CURRENT_DEPTH
 
     for _ in range(MAX_ITERATIONS):
@@ -235,7 +400,9 @@ def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0) ->
         msg = response.message
 
         if response.finish_reason == "stop":
-            return msg.content
+            if run_id:
+                save(run_id, messages)
+            return run_stop(msg.content, usage, depth)
 
         messages.append({
             "role": "assistant",
@@ -243,19 +410,26 @@ def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0) ->
             "tool_calls": msg.tool_calls,
         })
 
+        if run_id:
+            save(run_id, messages)
+
         for tool_call in msg.tool_calls:
             name = tool_call.function.name
             args = json.loads(tool_call.function.arguments)
 
-            print(f"  {label}-> {name}({str(args)[:70]})")
+            run_pre_tool(name, args, label)
+            result = run_post_tool(name, args, dispatch(name, args))
 
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call.id,
-                "content": dispatch(name, args),
+                "content": result,
             })
 
-    return "hit the iteration cap without finishing"
+            if run_id:
+                save(run_id, messages)
+
+    return run_stop("hit the iteration cap without finishing", usage, depth)
 
 
 def run_sub_agent(task: str, usage: Usage, depth: int = 1) -> str:
@@ -264,8 +438,9 @@ def run_sub_agent(task: str, usage: Usage, depth: int = 1) -> str:
 
     messages = [
         {"role": "system", "content":
-            "You are a sub-agent given one specific task. Do it yourself and report "
-            "back concisely — your reply is the entire result.\n\n"
+            assemble_system()
+            + "\n\nYou are a sub-agent given one specific task. Do it yourself and "
+            "report back concisely — your reply is the entire result.\n\n"
             "Delegating further is almost never right: it doubles the cost and the "
             "caller ends up reading a summary of a summary. If the task feels too "
             "big, narrow it and answer what you can."},
@@ -277,24 +452,46 @@ def run_sub_agent(task: str, usage: Usage, depth: int = 1) -> str:
     return result
 
 
-def run_agent(prompt: str, system: str | None = None) -> str:
+def run_agent(prompt: str, system: str | None = None, run_id: str = "") -> str:
     global _CURRENT_USAGE
 
     usage = Usage(MODEL)
     _CURRENT_USAGE = usage
 
     messages = [
-        {"role": "system", "content": system or "You are a helpful assistant."},
+        {"role": "system", "content": system or assemble_system()},
         {"role": "user", "content": prompt},
     ]
 
-    result = agent_loop(messages, usage)
-    print(f"\n[usage] {usage}")
-    return result
+    return agent_loop(messages, usage, run_id)
+
+
+def chat(system: str | None = None):
+    """Keep messages in RAM and wait for the next user line after each stop."""
+    global _CURRENT_USAGE
+
+    usage = Usage(MODEL)
+    _CURRENT_USAGE = usage
+    messages = [
+        {"role": "system", "content": system or assemble_system()},
+    ]
+
+    run_id = str(uuid.uuid4())
+
+    print("chat started. quit / exit / Ctrl-C to stop.")
+    while True:
+        try:
+            prompt = input("\nyou: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not prompt or prompt.lower() in ("q", "quit", "exit"):
+            break
+
+        messages.append({"role": "user", "content": prompt})
+        reply = agent_loop(messages, usage, run_id)
+        print(f"\nassistant: {reply}")
 
 
 if __name__ == "__main__":
-    print(run_agent(
-        "use a sub-agent to research recent AI agent framework news, then write "
-        "a short x post about the most interesting finding"
-    ))
+    chat()
