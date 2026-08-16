@@ -14,6 +14,16 @@ import sqlite3
 
 from registry import tool, get_schemas, dispatch
 
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor
+
+_provider = TracerProvider(resource=Resource.create({"service.name": "harness"}))
+_provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+trace.set_tracer_provider(_provider)
+tracer = trace.get_tracer("harness")
+
 load_dotenv()
 
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -33,15 +43,39 @@ CREATE TABLE IF NOT EXISTS conversations (
 
 """)
 
+def _tool_call_to_dict(tc):
+    if isinstance(tc, dict):
+        return tc
+    return {
+        "id": tc.id,
+        "type": getattr(tc, "type", "function"),
+        "function": {
+            "name": tc.function.name,
+            "arguments": tc.function.arguments,
+        },
+    }
+
+
+def _dump_messages(messages):
+    dumped = []
+    for m in messages:
+        item = dict(m)
+        if item.get("tool_calls"):
+            item["tool_calls"] = [_tool_call_to_dict(tc) for tc in item["tool_calls"]]
+        dumped.append(item)
+    return json.dumps(dumped)
+
+
 def save(run_id, messages):
     cursor.execute(
         """
         INSERT INTO conversations (content, run_id)
         VALUES (?, ?)
         """,
-        (messages, run_id),
+        (_dump_messages(messages), run_id),
     )
     connection.commit()
+
 
 def load(run_id):
     cursor.execute(
@@ -51,8 +85,10 @@ def load(run_id):
         """,
         (run_id,),
     )
-    matching_users = cursor.fetchall()
-    print("loaded messages from past converstion")
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return json.loads(row[0])
 
 
 MODEL = "gpt-4o-mini"
@@ -136,10 +172,15 @@ def llm_call(messages, usage: "Usage | None" = None, use_tools: bool = True, dep
             if use_tools:
                 kwargs["tools"] = _tools_for_depth(depth)
 
-            response = client.chat.completions.create(**kwargs)
-            if usage is not None:
-                usage.record(response.usage)
-            return response.choices[0]
+            with tracer.start_as_current_span("llm_call") as span:
+                span.set_attribute("llm.model", MODEL)
+                response = client.chat.completions.create(**kwargs)
+                if usage is not None:
+                    usage.record(response.usage)
+                if response.usage:
+                    span.set_attribute("llm.prompt_tokens", response.usage.prompt_tokens)
+                    span.set_attribute("llm.completion_tokens", response.usage.completion_tokens)
+                return response.choices[0]
 
         except RETRYABLE as e:
             last_error = e
@@ -388,11 +429,15 @@ _CURRENT_DEPTH: int = 0
 
 
 def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0, run_id: str = "") -> str:
-    global _CURRENT_DEPTH
+    with tracer.start_as_current_span("agent_turn"):
+        return _agent_loop(messages, usage, label, depth, run_id)
 
+
+def _agent_loop(messages: list, usage: Usage, label: str, depth: int, run_id: str) -> str:
+    global _CURRENT_DEPTH
     for _ in range(MAX_ITERATIONS):
         if usage.context_pct > COMPRESS_AT:
-            messages = compress(messages, usage)
+            messages[:] = compress(messages, usage)
 
         _CURRENT_DEPTH = depth      # a nested loop may have changed it
 
@@ -400,8 +445,15 @@ def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0, ru
         msg = response.message
 
         if response.finish_reason == "stop":
+
+            messages.append({
+                "role": "assistant",
+                "content": msg.content,
+            })
+
             if run_id:
                 save(run_id, messages)
+
             return run_stop(msg.content, usage, depth)
 
         messages.append({
@@ -418,7 +470,9 @@ def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0, ru
             args = json.loads(tool_call.function.arguments)
 
             run_pre_tool(name, args, label)
-            result = run_post_tool(name, args, dispatch(name, args))
+            with tracer.start_as_current_span("tool") as span:
+                span.set_attribute("tool.name", name)
+                result = run_post_tool(name, args, dispatch(name, args))
 
             messages.append({
                 "role": "tool",
@@ -429,6 +483,8 @@ def agent_loop(messages: list, usage: Usage, label: str = "", depth: int = 0, ru
             if run_id:
                 save(run_id, messages)
 
+    if run_id:
+        save(run_id, messages)
     return run_stop("hit the iteration cap without finishing", usage, depth)
 
 
@@ -447,7 +503,9 @@ def run_sub_agent(task: str, usage: Usage, depth: int = 1) -> str:
         {"role": "user", "content": task},
     ]
 
-    result = agent_loop(messages, usage, label="  " * depth, depth=depth)
+    with tracer.start_as_current_span("sub-agent") as span:
+        span.set_attribute("subagent.task", task[:80])
+        result = agent_loop(messages, usage, label="  " * depth, depth=depth)
     print(f"  [sub-agent] done, returned {len(result)} chars")
     return result
 
@@ -463,10 +521,10 @@ def run_agent(prompt: str, system: str | None = None, run_id: str = "") -> str:
         {"role": "user", "content": prompt},
     ]
 
-    return agent_loop(messages, usage, run_id)
+    return agent_loop(messages, usage, run_id=run_id)
 
 
-def chat(system: str | None = None):
+def chat(system: str | None = None, run_id: str = ""):
     """Keep messages in RAM and wait for the next user line after each stop."""
     global _CURRENT_USAGE
 
@@ -476,8 +534,20 @@ def chat(system: str | None = None):
         {"role": "system", "content": system or assemble_system()},
     ]
 
-    run_id = str(uuid.uuid4())
+    if not run_id:
+        run_id = input("run id (empty = new): ").strip()
 
+    if run_id:
+        loaded = load(run_id)
+        if loaded:
+            messages = loaded
+            print(f"resumed {run_id}")
+        else:
+            print(f"no checkpoint for {run_id}, starting fresh")
+    else:
+        run_id = str(uuid.uuid4())
+
+    print(f"run_id: {run_id}")
     print("chat started. quit / exit / Ctrl-C to stop.")
     while True:
         try:
@@ -489,7 +559,7 @@ def chat(system: str | None = None):
             break
 
         messages.append({"role": "user", "content": prompt})
-        reply = agent_loop(messages, usage, run_id)
+        reply = agent_loop(messages, usage, run_id=run_id)
         print(f"\nassistant: {reply}")
 
 
