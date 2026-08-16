@@ -1,16 +1,31 @@
 # agent-harness-from-scratch
 
-What LangGraph does for you, rebuilt from scratch in ~270 lines.
+What a packaged harness does for you, rebuilt in one file. No LangGraph, no Agent SDK.
 
-Tool registry, retry, token/cost tracking, context compression, sub-agents. No framework. Small enough to read in one sitting.
+Tool registry, retry, cost tracking, compression, skills, hooks, SQLite resume, OpenTelemetry spans, sub-agents. Small enough to read in one sitting.
 
 ## Run it
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env        # add your OpenAI + Tavily keys
+cp .env.example .env        # OpenAI + Tavily keys
 python harness.py
 ```
+
+Empty run id = new chat. Paste a previous id to resume. `quit` or Ctrl-C to stop.
+
+Spans print to the terminal when each `llm_call` / `tool` / `agent_turn` ends (`ConsoleSpanExporter`). Swap that exporter for Phoenix or LangSmith later — the wrap sites stay.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `harness.py` | loop, compression, chat, SQLite, OTEL |
+| `registry.py` | `@tool` → JSON schema + `dispatch` |
+| `rules/*.md` | always-on system prompt |
+| `skills/*/SKILL.md` | name + description in context; body via `load_skill` |
+| `workspace/` | offloaded tool results (>~20k tokens) |
+| `database.db` | checkpoints, gitignored |
 
 ## Notes
 
@@ -20,10 +35,22 @@ python harness.py
 
 **Billing is on cumulative tokens; compression triggers on the current prompt size.** Different numbers. Only one tells you how full the window is.
 
+**Rules vs skills.** Rules are standing constraints, always in message 0. Skills are procedures: catalog in the prompt, full file only after a tool call.
+
+**Tool results that are too large don't belong in the window.** Over ~20k tokens they go to `workspace/` and the model sees a path + 10-line preview. Compression is the other half: old *turns* get summarized at 85%.
+
+**OpenAI `tool_calls` are objects, not dicts.** `json.dumps` on the live `messages` list throws. Convert before SQLite.
+
 **Parallel tool calls cost a whole-file async conversion**, because one async leaf forces every caller above it. In LangGraph that's two edges from `START`.
+
+## Cut on purpose
+
+- LiteLLM / Temporal
+- Sandbox / secrets brokering
+- Full Claude Code hook list (this has `pre_tool`, `post_tool`, `stop`)
+- Prompt cache, tool-result read-back after offload
 
 ## Limitations
 
 - Tool calls run sequentially
-- Module globals where a context object belongs
-- One run per process
+- Module globals (`_CURRENT_USAGE`, `_CURRENT_DEPTH`) where a context object belongs
